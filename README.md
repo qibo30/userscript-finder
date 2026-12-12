@@ -2,7 +2,7 @@
 
 在当前网站一键查找可用的 **GreasyFork** 脚本。针对「打开是空的」「一直报网络错误」这一类网络问题做了多线路并发回退，国内网络下也能用。
 
-> 本仓库是 [GreasyFork #539863](https://greasyfork.org/scripts/539863) v5.2 的修复与增强版（v6.2.0）。
+> 本仓库是 [GreasyFork #539863](https://greasyfork.org/scripts/539863) v5.2 的修复与增强版（v6.2.1）。
 
 ## 问题背景
 
@@ -140,6 +140,23 @@ try {
 | 17 | 全挂后没有任何出口 | 失败页新增「在浏览器里打开 GreasyFork」 |
 | 18 | `parseList` 里 `querySelector` 被调用两次、`description` 取值可能抛错 | 提到循环外只查一次 |
 
+### v6.2.1 — 修「403 被 Cloudflare 挡住」
+
+线上诊断暴露出新情况：直连拿到的不是「连接被切断」，而是 **HTTP 403**。也就是说 GreasyFork 其实连得上，是 Cloudflare 把 `GM_xmlhttpRequest` 的请求判成了自动化。
+
+| # | 问题 | 修复 |
+| --- | --- | --- |
+| 19 | `GM_xmlhttpRequest` 默认是 `Accept` 为通配符的 XHR 请求，在 Cloudflare 的机器人评分里远低于真实页面导航 | 直连请求头改成文档导航的样子（`Accept` / `Accept-Language` / `Sec-Fetch-*` / `Upgrade-Insecure-Requests` / `Cache-Control`） |
+| 20 | 403 只报状态码，但四种情况的处理方式完全不同 | 连响应体一起看，区分 Error 1020（IP 被拉黑）/ 人机验证缺 `cf_clearance` / Error 1015（限流）/ 普通 403 |
+| 21 | 诊断详情只有一句话，看不出撞上哪种拦截页 | 每条线路附「返回片段」 |
+| 22 | 失败页只给笼统的「网络无法访问 GreasyFork」 | 按命中类型只给一条最该做的动作：换节点 / 过一次验证 / 等几分钟 |
+
+遇到 403 时按诊断提示操作：
+
+- **Error 1020** → 出口 IP 被拉黑，脚本绕不过去，换一个代理节点（别用机房 IP 段），或先关代理直连试一次
+- **人机验证（缺 `cf_clearance`）** → 点「在浏览器里打开」，等 GreasyFork 正常显示脚本列表后回来点「重试」；浏览器里过了验证会种下 cookie，扩展后续请求就能带上
+- **Error 1015** → 被限流，等几分钟
+
 ## 测试
 
 测试用 [jsdom](https://github.com/jsdom/jsdom) 真实执行脚本，覆盖网络回退、空结果、错误恢复、XSS、位置自愈与线路选择。
@@ -157,7 +174,7 @@ node run.mjs         # 主流程 6 个场景（真实网络 / 固定 HTML / 离�
 node edge.mjs        # 广告位跳过、XSS、错误后重开与重试按钮
 node filters.mjs     # 条数、搜索、近一年过滤、排序切换、缓存
 node channel.mjs     # 线路选择 10 个场景（自动回退 / 手动锁定 / 自愈 / 子菜单）
-node relays.mjs      # 返回格式与失败分类（Markdown / JSON 包裹 / 401 鉴权 / Cloudflare 拦截页）
+node relays.mjs      # 返回格式与失败分类（Markdown / JSON 包裹 / 401 / Cloudflare 挑战页 / 1020 / 裸 403）
 ```
 
 `run.mjs` 里的「真实网络」场景会真的发请求，需要能访问 `greasyfork.org` 或 `r.jina.ai`。

@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         ✨ 网站油猴脚本发现器 v6.2.0 · 多线路自由切换 ✨
+// @name         ✨ 网站油猴脚本发现器 v6.2.1 · 多线路自由切换 ✨
 // @namespace    http://tampermonkey.net/
-// @version      6.2.0
+// @version      6.2.1
 // @description  在当前网站一键查找可用的 GreasyFork 脚本。5 条数据线路自动回退（官方直连 / Jina / CodeTabs / AllOrigins / 自定义），HTML·JSON·Markdown 三种格式都能解析，右键图标可自由指定线路，网络失败与真的没有结果分开显示，带重试、诊断与按钮位置自愈。
 // @author       一只会飞的旺旺 (Optimized by AI)
 // @homepageURL  https://github.com/qibo30/userscript-finder
@@ -67,6 +67,17 @@
  *     串行时每条线路都要等满超时，4 条能转一两分钟；并发后通常 3~8 秒出结果。
  * 17. 失败页新增「在浏览器里打开 GreasyFork」，线路全挂时至少还能手动查。
  * 18. 修正 parseList 里 querySelector 被调用两次、以及 description 取值可能抛错的老问题。
+ *
+ * v6.2.1 —— 修「403 被 Cloudflare 挡住」这一类
+ * 19. 线上诊断暴露出新情况：直连拿到的不是「连接被切断」，而是 **HTTP 403** ——
+ *     说明 GreasyFork 其实连得上，是 Cloudflare 把 GM_xmlhttpRequest 的请求判成了自动化。
+ *     直连请求头改成一次真实「文档导航」该有的样子（Accept / Accept-Language /
+ *     Sec-Fetch-* / Upgrade-Insecure-Requests / Cache-Control），降低被风控的概率。
+ * 20. 403 不再只报状态码，而是连响应体一起看，区分四种完全不同的情况：
+ *     Error 1020（出口 IP 被拉黑，只能换节点）/ 人机验证缺 cf_clearance（过一次验证就好）/
+ *     Error 1015（限流，等几分钟）/ 普通 403。
+ * 21. 诊断详情每条线路都附「返回片段」，撞上哪种拦截页一眼就能看出来，不用再靠猜。
+ * 22. 失败页按命中的拦截类型只给一条最该做的动作，不再是一句笼统的「网络无法访问 GreasyFork」。
  */
 
 (function () {
@@ -111,6 +122,30 @@
     }
 
     /**
+     * 直连请求头。
+     *
+     * GreasyFork 现在挂在 Cloudflare 后面（页面里有 clckd / lhverifycode 这类风控标记），
+     * 而 GM_xmlhttpRequest 默认发的是 Accept 为通配符的 XHR 请求，在 CF 的机器人评分里
+     * 明显低于一次真实的页面导航 —— 表现就是浏览器能打开页面，脚本却拿到 HTTP 403。
+     * 这里补成一次「文档导航」该有的样子，能显著降低被 403 的概率。
+     *
+     * Sec-Fetch-* 属于浏览器保留头，扩展发出去大概率会被剥掉，带上无副作用，剥掉也不影响。
+     */
+    function directHeaders() {
+        return {
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Cache-Control': 'no-cache',
+            Pragma: 'no-cache',
+            'Upgrade-Insecure-Requests': '1',
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'none',
+            'Sec-Fetch-User': '?1',
+        };
+    }
+
+    /**
      * 数据线路。按顺序探测，第一个成功解析的线路会被记住并优先复用。
      * build(url) 把 GreasyFork 原始地址改写成该线路实际请求的地址。
      * 国内 greasyfork.org 基本不可直连，所以中转线路是主力，直连只作为「挂了梯子」时的最快路径。
@@ -120,7 +155,7 @@
             id: 'direct',
             label: '官方直连',
             build: (url) => url,
-            headers: {},
+            headers: directHeaders,
             timeout: DIRECT_TIMEOUT_MS,
         },
         {
@@ -284,11 +319,12 @@
         if (!raw.trim()) return { items: [], empty: false, recognized: false, kind: 'empty-body' };
 
         const head = raw.slice(0, 1500).toLowerCase();
-        if (BLOCK_MARKERS.some((m) => head.indexOf(m) !== -1)) {
+        const hit = BLOCK_MARKERS.filter((m) => head.indexOf(m) !== -1)[0];
+        if (hit) {
             const kind = /authentication required|unauthorized|invalid api key/.test(head) ? 'auth'
                 : /too many requests|rate limit/.test(head) ? 'ratelimit'
                 : 'blocked';
-            return { items: [], empty: false, recognized: false, kind };
+            return { items: [], empty: false, recognized: false, kind, matched: hit };
         }
 
         // 1) JSON 包裹
@@ -466,15 +502,76 @@
         if (status === 403) return '被拒绝（HTTP 403，可能触发风控或该中转需要 Key）';
         if (status === 404) return '中转地址不存在（HTTP 404）';
         if (status === 429) return '被限流（HTTP 429，请求太频繁，稍后重试或换线路）';
+        if (status === 503) return '人机验证或服务暂不可用（HTTP 503）';
         if (status >= 500) return `中转或源站异常（HTTP ${status}）`;
         return `HTTP ${status}`;
+    }
+
+    /** 从 HTML/文本里抠一段能看懂的摘要，用来判断到底撞上了哪种拦截 */
+    function bodySnippet(body, limit) {
+        const text = String(body || '')
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<[^>]*>/g, ' ')
+            .replace(/&nbsp;/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        const max = limit || 160;
+        return text.length > max ? text.slice(0, max) + '…' : text;
+    }
+
+    /**
+     * Cloudflare 拦下来时，光看 403 是分不清原因的，三种情况处理方式完全不同：
+     *   Error 1020 —— 防火墙规则按 IP/ASN 拉黑，换节点才行，改请求头没用；
+     *   人机验证页 —— 缺 cf_clearance，先在浏览器里过一次验证再来；
+     *   Error 1015 —— 限流，等一会儿。
+     * 所以这里连响应体和 cf-ray / cf-mitigated 一起看。
+     */
+    function cfVerdict(status, body, headers) {
+        const h = String(headers || '').toLowerCase();
+        const b = String(body || '').toLowerCase();
+
+        if (b.indexOf('error 1020') !== -1 || b.indexOf('you have been blocked') !== -1) {
+            return { kind: 'cf-1020', text: 'Cloudflare 防火墙拦截（Error 1020：该 IP / 机房被拉黑，换一个代理节点，改请求头没用）' };
+        }
+        if (b.indexOf('error 1015') !== -1) {
+            return { kind: 'cf-1015', text: 'Cloudflare 限流（Error 1015：请求过于频繁，等几分钟）' };
+        }
+        if (b.indexOf('just a moment') !== -1
+            || b.indexOf('checking your browser') !== -1
+            || b.indexOf('cf-browser-verification') !== -1
+            || h.indexOf('cf-mitigated') !== -1) {
+            return { kind: 'cf-challenge', text: 'Cloudflare 人机验证（缺 cf_clearance：先用浏览器打开 GreasyFork 过一次验证，再回来重试）' };
+        }
+        if (status === 403 && b.indexOf('cloudflare') !== -1) {
+            return { kind: 'cf-403', text: 'Cloudflare 拒绝（HTTP 403，请求特征被判为自动化）' };
+        }
+        return null;
+    }
+
+    /**
+     * 命中拦截时只给一条最该做的动作。
+     * 用户看到「403 / 1020 / cf_clearance」这些词是没用的，得告诉他是换节点还是过一次验证。
+     */
+    function cfAdvice(kinds) {
+        if (!kinds || !kinds.length) return '';
+        if (kinds.indexOf('cf-1020') !== -1) {
+            return 'Cloudflare 把你的出口 IP 拉黑了（Error 1020）。脚本绕不过去：换一个代理节点，或者先关掉代理直连试一次。';
+        }
+        if (kinds.indexOf('cf-challenge') !== -1 || kinds.indexOf('cf-403') !== -1) {
+            return 'Cloudflare 要求过一次人机验证。点下面「在浏览器里打开」，等 GreasyFork 正常显示出脚本列表后，回来点「重试」。';
+        }
+        if (kinds.indexOf('cf-1015') !== -1) {
+            return '被 Cloudflare 限流了（Error 1015），等几分钟再点「重试」。';
+        }
+        return '';
     }
 
     function describeUnrecognized(parsed) {
         switch (parsed.kind) {
             case 'auth': return '返回鉴权提示（需要 API Key）';
             case 'ratelimit': return '被限流（返回 429 提示页）';
-            case 'blocked': return '返回的是人机验证 / 拦截页';
+            case 'blocked': return `返回的是拦截 / 验证页${parsed.matched ? `（命中特征「${parsed.matched}」）` : ''}`;
             case 'empty-body': return '返回内容为空';
             case 'json-unknown': return '返回的 JSON 不是脚本列表';
             case 'md-unrecognized':
@@ -495,6 +592,7 @@
             const handles = [];
             const timers = [];
             const started = new Set();
+            const cfKinds = [];
             let finished = 0;
             let settled = false;
 
@@ -522,6 +620,7 @@
                 );
                 err.failures = failures;
                 err.locked = !!locked;
+                err.cfKinds = cfKinds;
                 reject(err);
             };
 
@@ -543,15 +642,24 @@
                     req.promise
                         .then((res) => {
                             const status = Number(res && res.status);
+                            const body = (res && res.responseText) || '';
+                            const respHeaders = (res && res.responseHeaders) || '';
+                            const verdict = cfVerdict(status, body, respHeaders);
+
                             if (status !== 200) {
-                                failures.push(`${ch.label}: ${describeStatus(status)}`);
-                                console.warn(LOG, `线路「${ch.label}」失败：HTTP ${status}`);
+                                const why = verdict ? verdict.text : describeStatus(status);
+                                if (verdict) cfKinds.push(verdict.kind);
+                                failures.push(`${ch.label}: ${why}｜返回片段：${bodySnippet(body, 100) || '(空)'}`);
+                                console.warn(LOG, `线路「${ch.label}」失败：HTTP ${status}`, bodySnippet(body, 200));
                                 return null;
                             }
-                            const parsed = parsePayload(res.responseText);
+
+                            const parsed = parsePayload(body);
                             if (!parsed.recognized) {
-                                failures.push(`${ch.label}: ${describeUnrecognized(parsed)}`);
-                                console.warn(LOG, `线路「${ch.label}」返回无法解析：${parsed.kind}`);
+                                if (verdict) cfKinds.push(verdict.kind);
+                                const why = verdict ? verdict.text : describeUnrecognized(parsed);
+                                failures.push(`${ch.label}: ${why}｜返回片段：${bodySnippet(body, 100) || '(空)'}`);
+                                console.warn(LOG, `线路「${ch.label}」返回无法解析：${parsed.kind}`, bodySnippet(body, 200));
                                 return null;
                             }
                             return { items: parsed.items, empty: parsed.empty, channel: ch, kind: parsed.kind };
@@ -920,13 +1028,14 @@
         if (state.error) {
             const detail = escapeHtml(state.error.message || String(state.error));
             const locked = !!state.error.locked;
+            const advice = cfAdvice(state.error.cfKinds || []);
             els.content.innerHTML =
                 '<div class="uf-state">'
                 + '<strong>没能取到脚本列表</strong>'
                 + '<div class="uf-hint">'
-                + (locked
+                + (advice || (locked
                     ? '你手动指定了线路，所以不会自动回退。可以改用其他线路，或切回「自动」。'
-                    : '所有可用线路都失败了。这通常不是「没有脚本」，而是网络无法访问 GreasyFork。')
+                    : '所有可用线路都失败了。这通常不是「没有脚本」，而是网络无法访问 GreasyFork。'))
                 + '</div>'
                 + '<div style="margin-top:14px">'
                 + '<button class="uf-btn" id="uf-retry">重试</button>'

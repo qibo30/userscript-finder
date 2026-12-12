@@ -27,6 +27,13 @@ const JSON_WRAPPED = JSON.stringify({ contents: FIXTURE_HTML });
 const AUTH_PAGE = 'Authentication required. Please provide an API key in the Authorization header.';
 const CF_PAGE = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Checking your browser before accessing.</body></html>';
 
+/** Cloudflare 按 IP/ASN 拉黑时返回的 403，和「缺 cf_clearance」的处理方式完全不同 */
+const CF_1020 = '<!DOCTYPE html><html><head><title>Access denied | greasyfork.org used Cloudflare</title></head>'
+    + '<body><h1>Sorry, you have been blocked</h1><p>Cloudflare Ray ID: 8a1b2c3d</p><p>Error 1020</p></body></html>';
+
+/** 没有 Cloudflare 特征、也没有响应体的裸 403 */
+const BARE_403 = '';
+
 function boot({ routes }) {
     const store = {};
     const log = [];
@@ -110,5 +117,17 @@ results.push(await scenario('3. Jina 401 -> 诊断里明确说要 API Key', (url
 
 /* 4. 全部返回 Cloudflare 挑战页 -> 必须报「人机验证」，不能报「没有脚本」 */
 results.push(await scenario('4. Cloudflare 挑战页 -> 报拦截，不报「没有脚本」', () => ({ status: 200, body: CF_PAGE })));
+
+/* 5. Cloudflare 1020（出口 IP 被拉黑）—— 用户实际遇到的形状，必须建议换节点而不是换线路 */
+results.push(await scenario('5. Cloudflare 1020 -> 建议换节点，不是换线路', (url) => {
+    if (url.startsWith('https://greasyfork.org/')) return { status: 403, body: CF_1020 };
+    return { status: 0 };
+}));
+
+/* 6. 裸 403、没有响应体 —— 不能崩，要退化成普通的「被拒绝」 */
+results.push(await scenario('6. 裸 403 无响应体 -> 退化为普通「被拒绝」', (url) => {
+    if (url.startsWith('https://greasyfork.org/')) return { status: 403, body: BARE_403 };
+    return { status: 0 };
+}));
 
 console.log(JSON.stringify(results, null, 2));
