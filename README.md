@@ -2,7 +2,7 @@
 
 在当前网站一键查找可用的 **GreasyFork** 脚本。针对「打开是空的」「一直报网络错误」这一类网络问题做了多线路并发回退，国内网络下也能用。
 
-> 本仓库是 [GreasyFork #539863](https://greasyfork.org/scripts/539863) v5.2 的修复与增强版（v6.2.1）。
+> 本仓库是 [GreasyFork #539863](https://greasyfork.org/scripts/539863) v5.2 的修复与增强版（v6.2.2）。
 
 ## 问题背景
 
@@ -157,6 +157,18 @@ try {
 - **人机验证（缺 `cf_clearance`）** → 点「在浏览器里打开」，等 GreasyFork 正常显示脚本列表后回来点「重试」；浏览器里过了验证会种下 cookie，扩展后续请求就能带上
 - **Error 1015** → 被限流，等几分钟
 
+### v6.2.2 — 真正解决 Cloudflare 的 JS 人机验证
+
+线上回传的片段确认：不是 IP 被拉黑（没有 1020），而是 Cloudflare 的 JS 挑战 —— `Just a moment... Enable JavaScript and cookies to continue`。这种验证浏览器能过、扩展过不了，但**浏览器过了之后会种下 `cf_clearance` cookie，扩展带上它就能放行**。
+
+| # | 问题 | 修复 |
+| --- | --- | --- |
+| 23 | 扩展请求拿不到 `cf_clearance`，永远停在「Just a moment...」 | 请求显式 `anonymous: false`，确保 cookie 随请求发出 |
+| 24 | 用户得过验证、再自己回来点重试，容易错过时机 | 新增「过一次验证并自动重试」：自动开验证页，每 5 秒探一次，最多 60 秒，一放行立刻出结果 |
+| 25 | 轮询可能在后台一直跑 | 手动刷新或关面板立刻停止轮询 |
+
+> 如果点了「过一次验证并自动重试」60 秒还没结果，看新标签页里 GreasyFork 是否能正常显示脚本列表：能显示就说明 `cf_clearance` 没共享给扩展（部分隐私设置会隔离 cookie），把诊断发出来。
+
 ## 测试
 
 测试用 [jsdom](https://github.com/jsdom/jsdom) 真实执行脚本，覆盖网络回退、空结果、错误恢复、XSS、位置自愈与线路选择。
@@ -174,7 +186,7 @@ node run.mjs         # 主流程 6 个场景（真实网络 / 固定 HTML / 离�
 node edge.mjs        # 广告位跳过、XSS、错误后重开与重试按钮
 node filters.mjs     # 条数、搜索、近一年过滤、排序切换、缓存
 node channel.mjs     # 线路选择 10 个场景（自动回退 / 手动锁定 / 自愈 / 子菜单）
-node relays.mjs      # 返回格式与失败分类（Markdown / JSON 包裹 / 401 / Cloudflare 挑战页 / 1020 / 裸 403）
+node relays.mjs      # 返回格式与失败分类（Markdown / JSON 包裹 / 401 / 挑战页 / 1020 / 裸 403 / 验证后自动重试）
 ```
 
 `run.mjs` 里的「真实网络」场景会真的发请求，需要能访问 `greasyfork.org` 或 `r.jina.ai`。

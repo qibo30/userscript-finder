@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         ✨ 网站油猴脚本发现器 v6.2.1 · 多线路自由切换 ✨
+// @name         ✨ 网站油猴脚本发现器 v6.2.2 · 多线路自由切换 ✨
 // @namespace    http://tampermonkey.net/
-// @version      6.2.1
+// @version      6.2.2
 // @description  在当前网站一键查找可用的 GreasyFork 脚本。5 条数据线路自动回退（官方直连 / Jina / CodeTabs / AllOrigins / 自定义），HTML·JSON·Markdown 三种格式都能解析，右键图标可自由指定线路，网络失败与真的没有结果分开显示，带重试、诊断与按钮位置自愈。
 // @author       一只会飞的旺旺 (Optimized by AI)
 // @homepageURL  https://github.com/qibo30/userscript-finder
@@ -78,6 +78,17 @@
  *     Error 1015（限流，等几分钟）/ 普通 403。
  * 21. 诊断详情每条线路都附「返回片段」，撞上哪种拦截页一眼就能看出来，不用再靠猜。
  * 22. 失败页按命中的拦截类型只给一条最该做的动作，不再是一句笼统的「网络无法访问 GreasyFork」。
+ *
+ * v6.2.2 —— 真正解决 Cloudflare 的 JS 人机验证
+ * 23. 用户回传的片段确认：不是 IP 被拉黑（没有 1020），是 Cloudflare 的 JS 挑战
+ *     （`Just a moment... Enable JavaScript and cookies to continue`）。这种验证浏览器能过、
+ *     扩展过不了 —— 但浏览器过了之后会在 greasyfork.org 种下 cf_clearance cookie，
+ *     扩展带上它就能放行。
+ * 24. 请求显式 `anonymous: false`，确保 cf_clearance 这类 cookie 会随请求发出去
+ *     （匿名请求永远只能拿到「Just a moment...」）。
+ * 25. 新增「过一次验证并自动重试」：自动打开验证页，然后每 5 秒用直连探一次，
+ *     最多等 60 秒，一放行立刻把结果渲染出来，不用用户掐着时间回来点重试。
+ *     手动刷新或关面板会立刻停掉轮询，不会在后台一直发请求。
  */
 
 (function () {
@@ -245,6 +256,9 @@
                     url: options.url,
                     headers: options.headers || {},
                     timeout: options.timeout,
+                    // 必须带 cookie：GreasyFork 的 Cloudflare 验证通过后靠 cf_clearance cookie 放行，
+                    // 匿名请求（不带 cookie）永远只能拿到「Just a moment...」
+                    anonymous: false,
                     onload: (r) => done(resolve, r),
                     onerror: () => done(reject, new Error('连接被切断（DNS 污染 / TLS 重置 / 代理拒绝）')),
                     ontimeout: () => done(reject, new Error(`超时（${Math.round((options.timeout || 0) / 1000)} 秒内没有响应）`)),
@@ -723,6 +737,12 @@
         channelLabel: '',
         fromCache: false,
         progress: '',
+        /** 正在等用户过 Cloudflare 验证，期间每 5 秒轮询一次直连 */
+        verifyWaiting: false,
+        verifyTry: 0,
+        verifyUrl: '',
+        verifyDomain: '',
+        verifySort: '',
     };
 
     let els = null;
@@ -1019,6 +1039,18 @@
     function renderContent() {
         if (!els) return;
 
+        if (state.verifyWaiting) {
+            els.content.innerHTML =
+                '<div class="uf-state"><strong>等你过一次 Cloudflare 验证</strong>'
+                + '<div class="uf-hint">已经在新标签页打开了 GreasyFork。<br>'
+                + '如果那边显示「Just a moment...」，让它自己跳过去、看到脚本列表就好，'
+                + '这里会自动出结果，不用手动点重试。</div>'
+                + '<div class="uf-hint" id="uf-verify-progress" style="margin-top:12px">'
+                + escapeHtml(state.progress || '等待验证通过…')
+                + '</div></div>';
+            return;
+        }
+
         if (state.loading) {
             els.content.innerHTML = '<div class="uf-state"><strong>正在获取脚本…</strong>'
                 + '<div class="uf-hint">首次使用中转线路会稍慢，请稍候</div></div>';
@@ -1028,7 +1060,9 @@
         if (state.error) {
             const detail = escapeHtml(state.error.message || String(state.error));
             const locked = !!state.error.locked;
-            const advice = cfAdvice(state.error.cfKinds || []);
+            const cfKinds = state.error.cfKinds || [];
+            const isChallenge = cfKinds.indexOf('cf-challenge') !== -1 || cfKinds.indexOf('cf-403') !== -1;
+            const advice = cfAdvice(cfKinds);
             els.content.innerHTML =
                 '<div class="uf-state">'
                 + '<strong>没能取到脚本列表</strong>'
@@ -1038,7 +1072,10 @@
                     : '所有可用线路都失败了。这通常不是「没有脚本」，而是网络无法访问 GreasyFork。'))
                 + '</div>'
                 + '<div style="margin-top:14px">'
-                + '<button class="uf-btn" id="uf-retry">重试</button>'
+                + (isChallenge
+                    ? '<button class="uf-btn" id="uf-verify">过一次验证并自动重试</button>'
+                      + '<button class="uf-btn" id="uf-retry" style="margin-left:8px">仅重试</button>'
+                    : '<button class="uf-btn" id="uf-retry">重试</button>')
                 + (locked ? '<button class="uf-btn" id="uf-unlock" style="margin-left:8px">切回自动</button>' : '')
                 + '<button class="uf-btn" id="uf-openweb" style="margin-left:8px">在浏览器里打开</button>'
                 + '</div>'
@@ -1046,6 +1083,8 @@
                 + '</div>';
             const retry = els.content.querySelector('#uf-retry');
             if (retry) retry.addEventListener('click', () => refresh(true));
+            const verify = els.content.querySelector('#uf-verify');
+            if (verify) verify.addEventListener('click', () => warmUpAndRetry());
             const unlock = els.content.querySelector('#uf-unlock');
             if (unlock) unlock.addEventListener('click', () => selectChannel(''));
             const openweb = els.content.querySelector('#uf-openweb');
@@ -1127,6 +1166,7 @@
 
     async function refresh(force) {
         if (state.loading) return;
+        state.verifyWaiting = false;   // 手动刷新会打断「等待验证」的轮询
         const sortBy = els.sort.value;
         const domain = rootDomain;
 
@@ -1467,6 +1507,82 @@
         window.open(url, '_blank', 'noopener');
     }
 
+    /**
+     * Cloudflare 的 JS 人机验证浏览器能过、扩展过不了 —— 但浏览器过了之后会在 greasyfork.org
+     * 种下 cf_clearance cookie，扩展后续请求带上这个 cookie 就能放行。
+     *
+     * 所以这里做成一条龙：开一个标签页让用户过验证，然后每 5 秒用直连探一次，
+     * 一旦放行立刻把结果渲染出来，用户不用自己掐着时间回来点重试。
+     */
+    function warmUpAndRetry() {
+        const sortBy = els && els.sort ? els.sort.value : DEFAULT_SORT;
+        const url = buildBySiteUrl(rootDomain, sortBy);
+        const direct = CHANNELS.filter((c) => c.id === 'direct')[0];
+        const MAX_TRIES = 12;
+        const INTERVAL_MS = 5000;
+
+        console.log(LOG, '打开验证页并开始轮询', url);
+        window.open(url, '_blank', 'noopener');
+
+        state.verifyWaiting = true;
+        state.verifyTry = 0;
+        state.verifyUrl = url;
+        state.verifyDomain = rootDomain;
+        state.verifySort = sortBy;
+        state.progress = '等待验证通过…';
+        renderContent();
+        renderStatus();
+
+        const finish = (err) => {
+            state.verifyWaiting = false;
+            state.progress = '';
+            state.error = err || null;
+            renderAll();
+        };
+
+        const tick = async () => {
+            if (!state.verifyWaiting) return;
+
+            state.verifyTry++;
+            state.progress = `等待验证通过…（第 ${state.verifyTry}/${MAX_TRIES} 次检查）`;
+            renderStatus();
+            const hint = els && els.content ? els.content.querySelector('#uf-verify-progress') : null;
+            if (hint) hint.textContent = state.progress;
+
+            try {
+                const res = await probeChannels([direct], url, null, []);
+                if (!state.verifyWaiting) return;
+                console.log(LOG, '验证通过，已拿到脚本列表');
+                state.items = res.items;
+                state.channelLabel = res.channel.label;
+                writeCache(rootDomain, sortBy, res.items, res.channel.label);
+                finish(null);
+                return;
+            } catch (e) {
+                // 还在验证中，继续等下一轮
+            }
+
+            if (state.verifyTry >= MAX_TRIES) {
+                const err = new Error(
+                    `等了 ${(MAX_TRIES * INTERVAL_MS) / 1000} 秒，直连仍然返回 Cloudflare 验证页。\n`
+                    + '可能的原因：\n'
+                    + '  · 新标签页里的 GreasyFork 也没能打开（那就不是验证问题，看那个页面报什么错）\n'
+                    + '  · 验证过了，但 cf_clearance 没有共享给扩展（部分浏览器/隐私设置会隔离 cookie）\n'
+                    + '  · 验证期间代理换了节点，cookie 绑定的 IP 变了\n'
+                    + '如果新标签页能正常看到脚本列表，就把这份诊断发我。'
+                );
+                err.locked = false;
+                err.cfKinds = ['cf-challenge'];
+                finish(err);
+                return;
+            }
+
+            setTimeout(tick, INTERVAL_MS);
+        };
+
+        setTimeout(tick, 4000);
+    }
+
     /* ============================ 面板 ============================ */
 
     function openPanel() {
@@ -1484,6 +1600,7 @@
 
     function closePanel() {
         if (!els) return;
+        state.verifyWaiting = false;   // 关面板就停掉验证轮询，别在后台一直发请求
         els.container.classList.remove('show');
         setTimeout(() => els.toggle.classList.remove('hidden'), ANIMATION_DURATION);
     }

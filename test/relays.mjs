@@ -68,13 +68,14 @@ function boot({ routes }) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const domReady = (window) => new Promise((r) => {
+    if (window.document.readyState === 'loading') window.document.addEventListener('DOMContentLoaded', r, { once: true });
+    else r();
+}).then(() => sleep(60));
+
 async function scenario(name, routes, waitMs = 2500) {
     const { window, log } = boot({ routes });
-    await new Promise((r) => {
-        if (window.document.readyState === 'loading') window.document.addEventListener('DOMContentLoaded', r, { once: true });
-        else r();
-    });
-    await sleep(60);
+    await domReady(window);
     window.document.getElementById('uf-toggle').click();
     await sleep(waitMs);
     const d = window.document;
@@ -129,5 +130,52 @@ results.push(await scenario('6. 裸 403 无响应体 -> 退化为普通「被拒
     if (url.startsWith('https://greasyfork.org/')) return { status: 403, body: BARE_403 };
     return { status: 0 };
 }));
+
+/* 7. Cloudflare 验证流程：点「过一次验证并自动重试」后，直连一放行就自动出结果，不用手动点重试 */
+{
+    let challenged = true;
+    const { window, log } = boot({
+        routes: (url) => {
+            if (!url.startsWith('https://greasyfork.org/')) return { status: 0 };
+            return challenged ? { status: 200, body: CF_PAGE } : { status: 200, body: FIXTURE_HTML };
+        },
+    });
+    await domReady(window);
+    window.document.getElementById('uf-toggle').click();
+    await sleep(1600);
+
+    const d = window.document;
+    const before = {
+        has_verify_button: !!d.querySelector('#uf-verify'),
+        is_error_state: !!d.querySelector('#uf-retry'),
+        items: d.querySelectorAll('#uf-content .uf-item').length,
+    };
+
+    challenged = false;                                   // 模拟用户在新标签页里过了验证
+    const verifyBtn = d.querySelector('#uf-verify');
+    if (verifyBtn) verifyBtn.click();
+    await sleep(600);
+
+    const waiting = {
+        shows_waiting_hint: !!d.querySelector('#uf-verify-progress'),
+        hint_text: (d.querySelector('#uf-verify-progress') || {}).textContent?.trim() || null,
+        items: d.querySelectorAll('#uf-content .uf-item').length,
+    };
+
+    await sleep(5000);                                    // 首次轮询在 4 秒后
+
+    results.push({
+        scenario: '7. 点「过一次验证并自动重试」-> 直连放行后自动出结果',
+        before,
+        waiting,
+        after: {
+            items: d.querySelectorAll('#uf-content .uf-item').length,
+            status: (d.getElementById('uf-status') || {}).textContent?.trim() || null,
+            still_waiting: !!d.querySelector('#uf-verify-progress'),
+            polls: log.filter((u) => u.startsWith('https://greasyfork.org/')).length,
+        },
+    });
+    window.close();
+}
 
 console.log(JSON.stringify(results, null, 2));
