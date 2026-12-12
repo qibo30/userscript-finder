@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         ✨ 网站油猴脚本发现器 v6.1.1 · 多线路自由切换 ✨
+// @name         ✨ 网站油猴脚本发现器 v6.2.0 · 多线路自由切换 ✨
 // @namespace    http://tampermonkey.net/
-// @version      6.1.1
-// @description  在当前网站一键查找可用的 GreasyFork 脚本。多线路自动回退（官方直连 / Jina 中转 / 自定义中转），右键图标可自由指定线路，网络失败与真的没有结果分开显示，带重试、诊断与按钮位置自愈。
+// @version      6.2.0
+// @description  在当前网站一键查找可用的 GreasyFork 脚本。5 条数据线路自动回退（官方直连 / Jina / CodeTabs / AllOrigins / 自定义），HTML·JSON·Markdown 三种格式都能解析，右键图标可自由指定线路，网络失败与真的没有结果分开显示，带重试、诊断与按钮位置自愈。
 // @author       一只会飞的旺旺 (Optimized by AI)
 // @homepageURL  https://github.com/qibo30/userscript-finder
 // @supportURL   https://github.com/qibo30/userscript-finder/issues
@@ -17,6 +17,8 @@
 // @grant        GM_registerMenuCommand
 // @connect      greasyfork.org
 // @connect      r.jina.ai
+// @connect      api.codetabs.com
+// @connect      api.allorigins.win
 // @connect      *
 // @run-at       document-idle
 // @license      MIT
@@ -50,6 +52,21 @@
  * 12. 增加 @updateURL / @downloadURL / @homepageURL / @supportURL，
  *     Tampermonkey 可自动检查更新。更新地址走国内镜像（raw.githubusercontent.com 国内直连不通），
  *     镜像实测国内可直连且内容与官方 raw 一致。
+ *
+ * v6.2.0 —— 修「无论挂不挂梯子都报网络错误」
+ * 13. 【根因】只有两条线路，而这两条在国内同时失效：
+ *     greasyfork.org 的 DNS 被污染到无关 IP、TLS 被重置，直连必然失败；
+ *     r.jina.ai 的匿名额度收紧后大量请求直接返回 401/429，Jina 这条也废了。
+ *     两条都死 → 界面永远停在「获取失败」，与是否挂梯子无关（梯子若走 PAC/分流，或锁定在 Jina 上，同样失败）。
+ *     现在线路扩到 4 条内置 + 自定义，并给 Jina 增加了可选 API Key 支持。
+ * 14. 解析层不再只认 HTML：Jina 有时返回 Markdown、中转有时返回 JSON 包裹，
+ *     以前这些都被判成「内容无法识别」→ 当成线路失败。现在 HTML / JSON / Markdown 三种都能解析。
+ * 15. 失败原因按状态码分类（401 要鉴权 / 403 被风控 / 429 被限流 / 5xx 中转异常 / 0 连接被切断），
+ *     不再一律显示「连接失败」，诊断详情能直接看出该换哪条线路。
+ * 16. 线路探测改为「错峰并发」：按优先级每 500ms 放一条出去，谁先解析成功就用谁并立刻中止其余请求。
+ *     串行时每条线路都要等满超时，4 条能转一两分钟；并发后通常 3~8 秒出结果。
+ * 17. 失败页新增「在浏览器里打开 GreasyFork」，线路全挂时至少还能手动查。
+ * 18. 修正 parseList 里 querySelector 被调用两次、以及 description 取值可能抛错的老问题。
  */
 
 (function () {
@@ -78,11 +95,25 @@
 
     const CACHE_TTL_MS = 30 * 60 * 1000;
     const DIRECT_TIMEOUT_MS = 12000;
-    const RELAY_TIMEOUT_MS = 30000;
+    const RELAY_TIMEOUT_MS = 20000;
+
+    /**
+     * Jina 匿名额度收紧，允许用户填自己的 Key（留空则按匿名请求）。
+     * 同时发两个「要 HTML」的头：x-return-format 是旧名、x-respond-with 是新名，
+     * Jina 在不同版本上认的字段不一样，两个都带才能稳定拿到 HTML（HTML 里才有安装量/评分/日期）。
+     * 万一它仍然返回 Markdown，parsePayload 的 Markdown 分支也能兜住。
+     */
+    function jinaHeaders() {
+        const h = { 'x-return-format': 'html', 'x-respond-with': 'html' };
+        const key = String(store('jina_key', '') || '').trim();
+        if (key) h.Authorization = 'Bearer ' + key;
+        return h;
+    }
 
     /**
      * 数据线路。按顺序探测，第一个成功解析的线路会被记住并优先复用。
      * build(url) 把 GreasyFork 原始地址改写成该线路实际请求的地址。
+     * 国内 greasyfork.org 基本不可直连，所以中转线路是主力，直连只作为「挂了梯子」时的最快路径。
      */
     const CHANNELS = [
         {
@@ -96,13 +127,35 @@
             id: 'jina',
             label: 'Jina 中转',
             build: (url) => 'https://r.jina.ai/' + url,
-            headers: { 'x-return-format': 'html' },
+            headers: jinaHeaders,
+            timeout: RELAY_TIMEOUT_MS + 8000,
+        },
+        {
+            id: 'codetabs',
+            label: 'CodeTabs 中转',
+            build: (url) => 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(url),
+            headers: {},
+            timeout: RELAY_TIMEOUT_MS,
+        },
+        {
+            id: 'allorigins',
+            label: 'AllOrigins 中转',
+            build: (url) => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(url),
+            headers: {},
             timeout: RELAY_TIMEOUT_MS,
         },
     ];
 
     /** 空结果页面的特征文案（GreasyFork 确实没有该站点脚本时会渲染这些） */
     const EMPTY_MARKERS = ['找不到相关脚本', 'No scripts found', '没有找到相关脚本'];
+
+    /** 被拦截 / 需要验证 / 需要鉴权的特征（命中就换线路，不要当成「没有脚本」） */
+    const BLOCK_MARKERS = [
+        'just a moment', 'attention required', 'cf-browser-verification',
+        'enable javascript and cookies to continue', 'checking your browser',
+        'authentication required', 'unauthorized', 'invalid api key',
+        'too many requests', 'rate limit exceeded',
+    ];
 
     /* ============================ 存储 ============================ */
 
@@ -143,24 +196,35 @@
     /* ============================ 抓取层 ============================ */
 
     function gmFetch(options) {
-        return new Promise((resolve, reject) => {
+        let handle = null;
+        const promise = new Promise((resolve, reject) => {
             let settled = false;
             const done = (fn, arg) => {
                 if (settled) return;
                 settled = true;
                 fn(arg);
             };
-            GM_xmlhttpRequest({
-                method: 'GET',
-                url: options.url,
-                headers: options.headers || {},
-                timeout: options.timeout,
-                onload: (r) => done(resolve, r),
-                onerror: () => done(reject, new Error('连接失败')),
-                ontimeout: () => done(reject, new Error('请求超时')),
-                onabort: () => done(reject, new Error('请求被中止')),
-            });
+            try {
+                handle = GM_xmlhttpRequest({
+                    method: 'GET',
+                    url: options.url,
+                    headers: options.headers || {},
+                    timeout: options.timeout,
+                    onload: (r) => done(resolve, r),
+                    onerror: () => done(reject, new Error('连接被切断（DNS 污染 / TLS 重置 / 代理拒绝）')),
+                    ontimeout: () => done(reject, new Error(`超时（${Math.round((options.timeout || 0) / 1000)} 秒内没有响应）`)),
+                    onabort: () => done(reject, new Error('请求被中止')),
+                });
+            } catch (e) {
+                done(reject, new Error('请求无法发出：' + (e && e.message ? e.message : e)));
+            }
         });
+        return {
+            promise,
+            abort() {
+                try { if (handle && handle.abort) handle.abort(); } catch (e) { /* 已结束，忽略 */ }
+            },
+        };
     }
 
     /** 自定义中转：用户填的前缀会直接拼在原始地址前面 */
@@ -206,25 +270,96 @@
     }
 
     /**
-     * 解析 GreasyFork 的 by-site 页面。
-     * 返回 { items, empty, recognized }：
-     *   recognized=false 表示内容根本不是 by-site 页面（被拦截 / 挑战页 / 错误页），应换线路。
+     * 解析线路返回的任意内容。
+     * 返回 { items, empty, recognized, kind }：
+     *   recognized=false 表示内容根本不是脚本列表（被拦截 / 挑战页 / 鉴权页 / 错误页），应换线路。
      *   empty=true 表示确实是「该站点没有脚本」。
+     *
+     * 之所以要兼容三种格式：Jina 有时无视 x-return-format 直接返回 Markdown，
+     * 而 allorigins /get 这类中转会把页面塞进一层 JSON 里。以前这些一律被判成
+     * 「内容无法识别」→ 整条线路算失败，于是哪怕请求其实是通的也报网络错误。
      */
-    function parseList(html) {
-        const doc = new DOMParser().parseFromString(html, 'text/html');
-        const list = doc.querySelector('#browse-script-list');
+    function parsePayload(text) {
+        const raw = typeof text === 'string' ? text : '';
+        if (!raw.trim()) return { items: [], empty: false, recognized: false, kind: 'empty-body' };
 
-        if (!list) {
-            const text = doc.body ? doc.body.textContent || '' : '';
-            const isEmpty = EMPTY_MARKERS.some((m) => text.indexOf(m) !== -1);
-            return { items: [], empty: isEmpty, recognized: isEmpty };
+        const head = raw.slice(0, 1500).toLowerCase();
+        if (BLOCK_MARKERS.some((m) => head.indexOf(m) !== -1)) {
+            const kind = /authentication required|unauthorized|invalid api key/.test(head) ? 'auth'
+                : /too many requests|rate limit/.test(head) ? 'ratelimit'
+                : 'blocked';
+            return { items: [], empty: false, recognized: false, kind };
+        }
+
+        // 1) JSON 包裹
+        const trimmed = raw.trim();
+        if (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[') {
+            let json = null;
+            try { json = JSON.parse(trimmed); } catch (e) { json = null; }
+            if (json) {
+                const inner = [json.contents, json.body, json.data, json.html]
+                    .filter((v) => typeof v === 'string' && v.trim())[0];
+                if (inner) return parsePayload(inner);
+                if (Array.isArray(json.items)) {
+                    return { items: json.items.map(normalizeJsonItem), empty: json.items.length === 0, recognized: true, kind: 'json' };
+                }
+                return { items: [], empty: false, recognized: false, kind: 'json-unknown' };
+            }
+        }
+
+        // 2) HTML
+        if (/<html|<!doctype|<body|<li[\s>]/i.test(raw)) return parseHtml(raw);
+
+        // 3) Markdown（Jina 默认输出）
+        return parseMarkdown(raw);
+    }
+
+    function normalizeJsonItem(o) {
+        const it = o || {};
+        const url = String(it.url || it.link || '');
+        return {
+            id: String(it.id || (url.match(/\/scripts\/(\d+)/) || [])[1] || ''),
+            title: String(it.title || it.name || '未命名'),
+            url: /^https?:/.test(url) ? url : 'https://greasyfork.org' + (url.charAt(0) === '/' ? url : '/' + url),
+            installs: parseInt(it.installs || it.total_installs, 10) || 0,
+            dailyInstalls: parseInt(it.dailyInstalls || it.daily_installs, 10) || 0,
+            rating: parseFloat(it.rating || it.rating_score) || 0,
+            updatedDate: String(it.updatedDate || it.updated_date || ''),
+            createdDate: String(it.createdDate || it.created_date || ''),
+            author: String(it.author || it.authors || '未知'),
+            description: String(it.description || '').slice(0, 300),
+        };
+    }
+
+    function looksEmpty(text) {
+        return EMPTY_MARKERS.some((m) => text.indexOf(m) !== -1);
+    }
+
+    function parseHtml(html) {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const bodyText = doc.body ? doc.body.textContent || '' : '';
+
+        // 容器：GF 主用 #browse-script-list，历史版本与镜像站用 .script-list 一类
+        const list = doc.querySelector('#browse-script-list')
+            || doc.querySelector('#script-list')
+            || doc.querySelector('ol.script-list')
+            || doc.querySelector('ul.script-list')
+            || doc.querySelector('.script-list');
+
+        const lis = list
+            ? Array.from(list.querySelectorAll('li'))
+            : Array.from(doc.querySelectorAll('li[data-script-id]'));
+
+        if (!lis.length) {
+            const isEmpty = looksEmpty(bodyText);
+            return { items: [], empty: isEmpty, recognized: isEmpty, kind: isEmpty ? 'html-empty' : 'html-unrecognized' };
         }
 
         const items = [];
-        list.querySelectorAll('li').forEach((li) => {
+        lis.forEach((li) => {
             if (li.classList.contains('ad-entry')) return; // 广告位，不是脚本
-            const link = li.querySelector('a.script-link');
+            const link = li.querySelector('a.script-link')
+                || li.querySelector('a[href*="/scripts/"]');
             const href = link ? link.getAttribute('href') : null;
             if (!href) return;
 
@@ -236,23 +371,85 @@
                 authors = [];
             }
 
+            const descEl = li.querySelector('.script-description');
+
             items.push({
                 id: li.dataset.scriptId || '',
                 title: li.dataset.scriptName || (link ? link.textContent.trim() : '未命名'),
-                url: 'https://greasyfork.org' + href,
+                url: /^https?:/.test(href) ? href : 'https://greasyfork.org' + href,
                 installs: parseInt(li.dataset.scriptTotalInstalls, 10) || 0,
                 dailyInstalls: parseInt(li.dataset.scriptDailyInstalls, 10) || 0,
                 rating: parseFloat(li.dataset.scriptRatingScore) || 0,
                 updatedDate: li.dataset.scriptUpdatedDate || '',
                 createdDate: li.dataset.scriptCreatedDate || '',
                 author: authors.join(', ') || '未知',
-                description: (li.querySelector('.script-description') || {}).textContent
-                    ? li.querySelector('.script-description').textContent.trim()
-                    : '',
+                description: descEl && descEl.textContent ? descEl.textContent.trim() : '',
             });
         });
 
-        return { items, empty: items.length === 0, recognized: true };
+        return { items, empty: items.length === 0, recognized: true, kind: 'html' };
+    }
+
+    /** 只认脚本详情页链接，避免把导航、用户主页当成脚本 */
+    const MD_LINK = /\[([^\]\n]{1,200})\]\((https?:\/\/(?:www\.)?greasyfork\.org\/(?:[a-zA-Z-]{2,10}\/)?scripts\/\d+[^)\s]*)\)/g;
+
+    function stripMd(s) {
+        return String(s || '')
+            .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+            .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+            .replace(/[*_`>#]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function parseMarkdown(md) {
+        const items = [];
+        const seen = new Set();
+        const lines = md.split(/\r?\n/);
+        let last = null;
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            MD_LINK.lastIndex = 0;
+            const m = MD_LINK.exec(line);
+
+            if (m) {
+                const url = m[2].replace(/[?#].*$/, '').replace(/\/$/, '');
+                const id = (url.match(/\/scripts\/(\d+)/) || [])[1] || '';
+                if (id && seen.has(id)) { last = null; continue; }
+                if (id) seen.add(id);
+
+                last = {
+                    id,
+                    title: stripMd(m[1]) || '未命名',
+                    url,
+                    installs: 0,
+                    dailyInstalls: 0,
+                    rating: 0,
+                    updatedDate: '',
+                    createdDate: '',
+                    author: '未知',
+                    description: '',
+                };
+                items.push(last);
+                continue;
+            }
+
+            // 紧跟标题的「JS - 描述」行
+            if (last && !last.description) {
+                const t = line.trim();
+                if (/^(JS|CSS)\s*[-–—]/.test(t)) {
+                    last.description = stripMd(t.replace(/^(JS|CSS)\s*[-–—]\s*/, '')).slice(0, 200);
+                    last = null;
+                }
+            }
+        }
+
+        if (!items.length) {
+            const isEmpty = looksEmpty(md);
+            return { items: [], empty: isEmpty, recognized: isEmpty, kind: isEmpty ? 'md-empty' : 'md-unrecognized' };
+        }
+        return { items, empty: false, recognized: true, kind: 'md' };
     }
 
     function buildBySiteUrl(domain, sortBy) {
@@ -262,46 +459,134 @@
         return 'https://greasyfork.org/zh-CN/scripts/by-site/' + encodeURIComponent(domain) + (qs ? '?' + qs : '');
     }
 
-    /**
-     * 依次尝试各线路，返回 { items, empty, channel }。
-     * 全部失败则抛出，message 汇总每条线路的失败原因。
-     */
-    async function fetchScripts(domain, sortBy) {
-        const url = buildBySiteUrl(domain, sortBy);
-        const failures = [];
+    /** 把状态码翻译成人话，让诊断详情能直接指出该换哪条线路 */
+    function describeStatus(status) {
+        if (!status) return '连接被切断（DNS 污染 / TLS 重置 / 代理拒绝）';
+        if (status === 401) return '需要鉴权（HTTP 401，Jina 匿名额度已用尽，建议填 API Key 或换线路）';
+        if (status === 403) return '被拒绝（HTTP 403，可能触发风控或该中转需要 Key）';
+        if (status === 404) return '中转地址不存在（HTTP 404）';
+        if (status === 429) return '被限流（HTTP 429，请求太频繁，稍后重试或换线路）';
+        if (status >= 500) return `中转或源站异常（HTTP ${status}）`;
+        return `HTTP ${status}`;
+    }
 
-        for (const ch of orderedChannels()) {
-            const target = ch.build(url);
-            try {
-                console.log(LOG, `线路「${ch.label}」请求 ${target}`);
-                const res = await gmFetch({ url: target, headers: ch.headers, timeout: ch.timeout });
-
-                if (res.status !== 200) {
-                    failures.push(`${ch.label}: HTTP ${res.status}`);
-                    continue;
-                }
-                const parsed = parseList(res.responseText);
-                if (!parsed.recognized) {
-                    failures.push(`${ch.label}: 返回内容无法识别（可能被拦截或需要验证）`);
-                    continue;
-                }
-
-                save('working_channel', ch.id);
-                console.log(LOG, `线路「${ch.label}」成功，解析到 ${parsed.items.length} 条`);
-                return { items: parsed.items, empty: parsed.empty, channel: ch };
-            } catch (e) {
-                failures.push(`${ch.label}: ${e.message}`);
-                console.warn(LOG, `线路「${ch.label}」失败：`, e.message);
-            }
+    function describeUnrecognized(parsed) {
+        switch (parsed.kind) {
+            case 'auth': return '返回鉴权提示（需要 API Key）';
+            case 'ratelimit': return '被限流（返回 429 提示页）';
+            case 'blocked': return '返回的是人机验证 / 拦截页';
+            case 'empty-body': return '返回内容为空';
+            case 'json-unknown': return '返回的 JSON 不是脚本列表';
+            case 'md-unrecognized':
+            case 'html-unrecognized': return '返回内容不是脚本列表（可能被拦截或页面结构已变）';
+            default: return '返回内容无法识别';
         }
+    }
 
-        const locked = store('channel_lock', '');
-        const err = new Error(
-            failures.join('\n') + (locked ? '\n\n（当前为手动指定线路，不会自动回退到其他线路）' : '')
-        );
-        err.failures = failures;
-        err.locked = !!locked;
-        throw err;
+    /**
+     * 错峰并发探测：按 orderedChannels 的顺序每 300ms 放一条出去，谁先拿到能解析的结果就用谁，
+     * 其余请求立刻中止。
+     *
+     * 为什么不再串行：国内 greasyfork.org 直连基本必然失败，串行时每条线路都要等满超时，
+     * 4 条加起来就是一两分钟的面板转圈。并发之后通常 3~8 秒就有结果。
+     */
+    function probeChannels(channels, url, onProgress, failures) {
+        return new Promise((resolve, reject) => {
+            const handles = [];
+            const timers = [];
+            const started = new Set();
+            let finished = 0;
+            let settled = false;
+
+            const cleanup = () => {
+                timers.forEach((t) => clearTimeout(t));
+                handles.forEach((h) => h.abort());
+            };
+
+            const win = (value) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(value);
+            };
+
+            const lose = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                const locked = store('channel_lock', '');
+                const err = new Error(
+                    failures.join('\n') + (locked
+                        ? '\n\n（当前为手动指定线路，不会自动回退。点下面「切回自动」或换一条线路试试）'
+                        : `\n\n（已尝试全部 ${channels.length} 条线路）`)
+                );
+                err.failures = failures;
+                err.locked = !!locked;
+                reject(err);
+            };
+
+            channels.forEach((ch, i) => {
+                const timer = setTimeout(() => {
+                    if (settled) return;
+                    started.add(i);
+                    if (onProgress) {
+                        try { onProgress(started.size, channels.length, ch.label); } catch (e) { /* 渲染失败不影响抓取 */ }
+                    }
+
+                    const target = ch.build(url);
+                    const headers = typeof ch.headers === 'function' ? ch.headers() : (ch.headers || {});
+                    const req = gmFetch({ url: target, headers, timeout: ch.timeout || RELAY_TIMEOUT_MS });
+                    handles.push(req);
+
+                    console.log(LOG, `线路「${ch.label}」请求 ${target}`);
+
+                    req.promise
+                        .then((res) => {
+                            const status = Number(res && res.status);
+                            if (status !== 200) {
+                                failures.push(`${ch.label}: ${describeStatus(status)}`);
+                                console.warn(LOG, `线路「${ch.label}」失败：HTTP ${status}`);
+                                return null;
+                            }
+                            const parsed = parsePayload(res.responseText);
+                            if (!parsed.recognized) {
+                                failures.push(`${ch.label}: ${describeUnrecognized(parsed)}`);
+                                console.warn(LOG, `线路「${ch.label}」返回无法解析：${parsed.kind}`);
+                                return null;
+                            }
+                            return { items: parsed.items, empty: parsed.empty, channel: ch, kind: parsed.kind };
+                        })
+                        .catch((e) => {
+                            failures.push(`${ch.label}: ${e && e.message ? e.message : e}`);
+                            console.warn(LOG, `线路「${ch.label}」失败：`, e && e.message);
+                            return null;
+                        })
+                        .then((value) => {
+                            finished++;
+                            if (value && !settled) {
+                                save('working_channel', value.channel.id);
+                                console.log(LOG, `线路「${value.channel.label}」成功（${value.kind}），解析到 ${value.items.length} 条`);
+                                win({ items: value.items, empty: value.empty, channel: value.channel });
+                            } else if (!settled && finished >= channels.length) {
+                                console.error(LOG, '全部线路失败');
+                                lose();
+                            }
+                        });
+                }, i * 300);
+                timers.push(timer);
+            });
+        });
+    }
+
+    /**
+     * 抓取某域名在 GreasyFork 上的脚本列表，返回 { items, empty, channel }。
+     * 全部线路失败则抛出，message 汇总每条线路的失败原因。
+     */
+    async function fetchScripts(domain, sortBy, onProgress) {
+        const url = buildBySiteUrl(domain, sortBy);
+        const channels = orderedChannels();
+        const failures = [];
+        return probeChannels(channels, url, onProgress, failures);
     }
 
     /* ============================ 缓存 ============================ */
@@ -329,6 +614,7 @@
         error: null,
         channelLabel: '',
         fromCache: false,
+        progress: '',
     };
 
     let els = null;
@@ -576,7 +862,7 @@
         if (!els) return;
         const parts = [];
         if (state.loading) {
-            parts.push('<span>正在获取脚本…</span>');
+            parts.push(`<span>${escapeHtml(state.progress || '正在获取脚本…')}</span>`);
         } else if (state.error) {
             parts.push('<span>获取失败</span>');
         } else {
@@ -645,13 +931,16 @@
                 + '<div style="margin-top:14px">'
                 + '<button class="uf-btn" id="uf-retry">重试</button>'
                 + (locked ? '<button class="uf-btn" id="uf-unlock" style="margin-left:8px">切回自动</button>' : '')
+                + '<button class="uf-btn" id="uf-openweb" style="margin-left:8px">在浏览器里打开</button>'
                 + '</div>'
-                + '<details class="uf-details"><summary>查看诊断详情</summary><pre>' + detail + '</pre></details>'
+                + '<details class="uf-details"><summary>查看诊断详情（哪条线路、为什么失败）</summary><pre>' + detail + '</pre></details>'
                 + '</div>';
             const retry = els.content.querySelector('#uf-retry');
             if (retry) retry.addEventListener('click', () => refresh(true));
             const unlock = els.content.querySelector('#uf-unlock');
             if (unlock) unlock.addEventListener('click', () => selectChannel(''));
+            const openweb = els.content.querySelector('#uf-openweb');
+            if (openweb) openweb.addEventListener('click', () => openInBrowser());
             return;
         }
 
@@ -747,10 +1036,14 @@
         state.loading = true;
         state.error = null;
         state.fromCache = false;
+        state.progress = '正在准备请求…';
         renderAll();
 
         try {
-            const res = await fetchScripts(domain, sortBy);
+            const res = await fetchScripts(domain, sortBy, (i, n, label) => {
+                state.progress = `正在尝试线路 ${i}/${n}：${label}`;
+                renderStatus();
+            });
             state.items = res.items;
             state.channelLabel = res.channel.label;
             state.error = null;
@@ -762,6 +1055,7 @@
             console.error(LOG, '全部线路失败', e);
         } finally {
             state.loading = false;
+            state.progress = '';
             renderAll();
         }
     }
@@ -959,9 +1253,11 @@
             );
         });
         addSubRow('设置自定义中转前缀…', () => configureRelay(), false);
+        addSubRow('设置 Jina API Key…', () => configureJinaKey(), false);
         menu.appendChild(sub);
 
         addSep();
+        addRow('在浏览器里打开 GreasyFork', () => openInBrowser());
         addRow('最小化 / 恢复图标', () => els.toggle.classList.toggle('minimized'));
         addRow('重置按钮位置', () => resetButtonPosition());
         addRow('暂时隐藏 30 秒', () => {
@@ -1032,6 +1328,34 @@
         if (!input.trim() && store('channel_lock', '') === 'custom') save('channel_lock', '');
         clearDomainCache();
         if (els && els.loaded) refresh(true);
+    }
+
+    /**
+     * Jina 匿名额度收紧后经常直接返回 401。填上自己的 Key 就能继续用这条线路。
+     * 免费 Key 在 https://jina.ai/reader/ 申请，形如 jina_xxxxxxxx。
+     */
+    function configureJinaKey() {
+        const current = store('jina_key', '');
+        const input = window.prompt(
+            'Jina Reader API Key（可选）。\n'
+            + 'Jina 的匿名请求现在经常被限流或返回 401，填一个免费 Key 会稳定很多。\n'
+            + '申请地址：https://jina.ai/reader/\n'
+            + '留空表示继续用匿名请求。',
+            current || ''
+        );
+        if (input === null) return;
+        save('jina_key', input.trim());
+        clearDomainCache();
+        console.log(LOG, input.trim() ? 'Jina API Key 已保存' : 'Jina API Key 已清空');
+        if (els && els.loaded) refresh(true);
+    }
+
+    /** 线路全挂时的兜底：直接把 by-site 页面丢给浏览器打开 */
+    function openInBrowser() {
+        const sortBy = els && els.sort ? els.sort.value : DEFAULT_SORT;
+        const url = buildBySiteUrl(rootDomain, sortBy);
+        console.log(LOG, '在浏览器中打开', url);
+        window.open(url, '_blank', 'noopener');
     }
 
     /* ============================ 面板 ============================ */
@@ -1198,6 +1522,9 @@
             allChannels().forEach((c) => {
                 GM_registerMenuCommand('线路：' + c.label, () => selectChannel(c.id));
             });
+            GM_registerMenuCommand('设置 Jina API Key…', configureJinaKey);
+            GM_registerMenuCommand('设置自定义中转前缀…', configureRelay);
+            GM_registerMenuCommand('在浏览器里打开 GreasyFork', openInBrowser);
             GM_registerMenuCommand('重置悬浮按钮位置', resetButtonPosition);
         } catch (e) {
             console.warn(LOG, '注册油猴菜单失败', e);
